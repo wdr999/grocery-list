@@ -33,12 +33,18 @@
   #start h1 { font-size: 30px; }
   #start p { color: #98a2b3; line-height: 1.4; margin-bottom: 12px; }
   #start label.button { padding: 20px; font-size: 22px; }
+  #cards { display: flex; flex-direction: column; gap: 10px; }
+  .card { display: flex; align-items: center; gap: 14px; padding: 10px; text-align: left; }
+  .card img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; flex: none; }
+  .card span { min-width: 0; overflow-wrap: anywhere; }
+  .card small { display: block; font-size: 15px; font-weight: 400; color: #98a2b3; margin-top: 4px; }
+  #name { background: none; padding: 0 8px; font-size: 22px; font-weight: 700; max-width: 100%; }
 
   header {
     position: sticky; top: 0; z-index: 2; background: #111418; text-align: center;
     padding: calc(env(safe-area-inset-top) + 10px) 12px 10px;
   }
-  #count { font-size: 22px; font-weight: 700; }
+  #count { font-size: 17px; font-weight: 600; margin-top: 4px; }
   #hint { font-size: 14px; color: #98a2b3; margin-top: 4px; }
   #wrap { padding: 0 8px calc(env(safe-area-inset-bottom) + 90px); }
   #stage { position: relative; margin: 0 auto; overflow: hidden; border-radius: 8px; }
@@ -71,15 +77,17 @@
 <body>
 
 <section id="start">
-  <h1>Grocery List</h1>
-  <p>Take a picture of your handwritten list. Then tap each item as it goes in the cart.</p>
+  <h1 id="title">Grocery List</h1>
+  <p id="intro">Take a picture of your handwritten list. Then tap each item as it goes in the cart.</p>
+  <div id="cards"></div>
+  <p id="another" hidden>Add another list</p>
   <label class="button primary">Take a photo<input type="file" accept="image/*" capture="environment" class="pick"></label>
   <label class="button">Choose a photo<input type="file" accept="image/*" class="pick"></label>
-  <button id="back" hidden>Back to my list</button>
 </section>
 
 <section id="list" hidden>
   <header>
+    <button id="name" aria-label="Rename this list"></button>
     <div id="count"></div>
     <div id="hint"></div>
   </header>
@@ -87,7 +95,7 @@
   <footer id="shopBar">
     <button id="fix">Fix lines</button>
     <button id="uncheck">Uncheck all</button>
-    <button id="newList">New list</button>
+    <button id="home">My lists</button>
     <button id="deleteList">Delete list</button>
   </footer>
   <footer id="fixBar" hidden>
@@ -101,19 +109,42 @@
 
 <script src="detect.js"></script>
 <script>
-const KEY = "grocery-list";
+const OLD_KEY = "grocery-list";     // the single list of the first version
+const INDEX_KEY = "grocery-lists";  // { ids: [...], open: id or null }
+const keyOf = id => "grocery-list:" + id;
 const $ = id => document.getElementById(id);
 const stage = $("stage"), view = $("view");
 
-let list = null;      // { img (data URL), w, h, items: [{x, y, w, h, done}] }
+let list = null;      // { id, name, img (data URL), w, h, items: [{x, y, w, h, done}] }
 let photo = null;     // decoded <img> of list.img
 let fixing = false;
 let history = [];     // item snapshots for Undo
 let crop = { x: 0, y: 0, w: 1, h: 1 };
 
-function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(list)); }
-  catch (e) { console.warn("Could not save the list", e); }
+function read(key) {
+  try { return JSON.parse(localStorage.getItem(key)); }
+  catch (e) { return null; }
+}
+
+function write(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch (e) { console.warn("Could not save", e); return false; }
+}
+
+const index = read(INDEX_KEY) || { ids: [], open: null };
+const saveIndex = () => write(INDEX_KEY, index);
+const save = () => write(keyOf(list.id), list);
+
+// Files a new list and makes it the open one. False if there's no room.
+function addList(l) {
+  l.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  if (!write(keyOf(l.id), l)) return false;
+  index.ids.push(l.id);
+  index.open = l.id;
+  if (saveIndex()) return true;
+  index.ids.pop();
+  localStorage.removeItem(keyOf(l.id));
+  return false;
 }
 
 function loadImage(src) {
@@ -162,9 +193,17 @@ async function handleFile(file) {
     g.fillStyle = "#111418";
     g.fillRect(0, 0, level.width, level.height);
 
-    list = { img: level.toDataURL("image/jpeg", 0.8), w: level.width, h: level.height, items };
-    photo = await loadImage(list.img);
-    save();
+    const made = { img: level.toDataURL("image/jpeg", 0.8), w: level.width, h: level.height, items };
+    const picture = await loadImage(made.img);
+    $("busy").hidden = true;
+    const fallback = "List " + (index.ids.length + 1);
+    made.name = (prompt("Name this list (Grocery, Hardware…)", fallback) || "").trim() || fallback;
+    if (!addList(made)) {
+      alert("There's no room to save another list. Delete an old one and try again.");
+      return;
+    }
+    list = made;
+    photo = picture;
     showList(items.length === 0);
   } catch (e) {
     console.error(e);
@@ -177,10 +216,56 @@ async function handleFile(file) {
 
 // ---- screens ----
 
+function progress(l) {
+  const n = l.items.length, done = l.items.filter(i => i.done).length;
+  return n && done === n ? "All done! 🎉" : done + " of " + n + " in the cart";
+}
+
 function showStart() {
+  list = photo = null;
+  index.open = null;
+  saveIndex();
   $("start").hidden = false;
   $("list").hidden = true;
-  $("back").hidden = !list;
+
+  const cards = $("cards");
+  cards.textContent = "";
+  for (const id of index.ids) {
+    const l = read(keyOf(id));
+    if (!l) continue;
+    const card = document.createElement("button");
+    card.className = "card";
+    const thumb = document.createElement("img");
+    thumb.src = l.img;
+    thumb.alt = "";
+    const text = document.createElement("span"), small = document.createElement("small");
+    text.textContent = l.name;
+    small.textContent = progress(l);
+    text.appendChild(small);
+    card.append(thumb, text);
+    card.onclick = () => openList(id);
+    cards.appendChild(card);
+  }
+  const any = cards.children.length > 0;
+  $("title").textContent = any ? "My Lists" : "Grocery List";
+  $("intro").hidden = any;
+  cards.hidden = !any;
+  $("another").hidden = !any;
+  window.scrollTo(0, 0);
+}
+
+async function openList(id) {
+  try {
+    const l = read(keyOf(id));
+    photo = await loadImage(l.img);
+    list = l;
+    index.open = id;
+    saveIndex();
+    showList();
+  } catch (e) {
+    console.warn("Could not open the list", e);
+    showStart();
+  }
 }
 
 function showList(startFixing = false) {
@@ -241,12 +326,13 @@ function place(el, b) {
 }
 
 function status() {
-  const n = list.items.length, done = list.items.filter(i => i.done).length;
+  const n = list.items.length;
+  $("name").textContent = list.name + " ✎";
   if (fixing) {
     $("count").textContent = n + (n === 1 ? " line" : " lines");
     $("hint").textContent = "Tap a box to remove it. Drag across an item to box it.";
   } else {
-    $("count").textContent = n && done === n ? "All done! 🎉" : done + " of " + n + " in the cart";
+    $("count").textContent = progress(list);
     $("hint").textContent = "Tap an item to cross it off. Tap again to undo.";
   }
   $("undo").disabled = !history.length;
@@ -354,12 +440,18 @@ document.querySelectorAll(".pick").forEach(input => input.addEventListener("chan
   if (file) handleFile(file);
 }));
 
-$("back").onclick = () => showList();
-$("newList").onclick = showStart;
+$("home").onclick = showStart;
+$("name").onclick = () => {
+  const name = (prompt("Name this list", list.name) || "").trim();
+  if (!name) return;
+  list.name = name;
+  save();
+  status();
+};
 $("deleteList").onclick = () => {
-  if (!confirm("Delete this list? This can't be undone.")) return;
-  localStorage.removeItem(KEY);
-  list = photo = null;
+  if (!confirm('Delete "' + list.name + '"? This can\'t be undone.')) return;
+  localStorage.removeItem(keyOf(list.id));
+  index.ids = index.ids.filter(id => id !== list.id);
   history = [];
   showStart();
 };
@@ -390,16 +482,16 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !$("list").hidden) keepAwake();
 });
 
+// Carry over the one list saved by the first version of the app.
+const old = read(OLD_KEY);
+if (old && old.img) {
+  old.name = "Grocery";
+  if (addList(old)) localStorage.removeItem(OLD_KEY);
+}
+
 // Pick up where we left off.
-(async () => {
-  try {
-    const saved = JSON.parse(localStorage.getItem(KEY));
-    if (!saved) return;
-    photo = await loadImage(saved.img);
-    list = saved;
-    showList();
-  } catch (e) { console.warn("Could not restore the list", e); }
-})();
+if (index.open) openList(index.open);
+else showStart();
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 </script>
