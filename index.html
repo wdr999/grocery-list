@@ -58,6 +58,8 @@
     display: flex; gap: 8px; padding: 10px 10px calc(env(safe-area-inset-bottom) + 10px);
   }
   footer button { flex: 1; }
+  #shopBar button { font-size: 16px; padding: 12px 4px; }
+  #deleteList { color: #f87171; }
   button:disabled { opacity: .4; }
 
   #busy {
@@ -86,6 +88,7 @@
     <button id="fix">Fix lines</button>
     <button id="uncheck">Uncheck all</button>
     <button id="newList">New list</button>
+    <button id="deleteList">Delete list</button>
   </footer>
   <footer id="fixBar" hidden>
     <button id="undo">Undo</button>
@@ -353,6 +356,13 @@ document.querySelectorAll(".pick").forEach(input => input.addEventListener("chan
 
 $("back").onclick = () => showList();
 $("newList").onclick = showStart;
+$("deleteList").onclick = () => {
+  if (!confirm("Delete this list? This can't be undone.")) return;
+  localStorage.removeItem(KEY);
+  list = photo = null;
+  history = [];
+  showStart();
+};
 $("fix").onclick = () => setFixing(true);
 $("fixDone").onclick = () => setFixing(false);
 $("undo").onclick = () => { list.items = history.pop(); save(); render(); };
@@ -370,7 +380,7 @@ $("uncheck").onclick = () => {
   render();
 };
 
-window.addEventListener("resize", () => { if (!$("list").hidden && !drag) render(); });
+window.addEventListener("resize", () => { if (list && !$("list").hidden && !drag) render(); });
 
 // Stop the screen dimming mid-aisle, where the phone allows it.
 async function keepAwake() {
