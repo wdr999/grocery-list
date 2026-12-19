@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111418">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Groceries">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Grocery List</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #111418; color: #f2f4f7;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  button, label.button {
+    font: inherit; font-size: 18px; font-weight: 600; border: 0; border-radius: 14px;
+    padding: 14px; cursor: pointer; background: #252b33; color: #f2f4f7; text-align: center;
+  }
+  .primary, label.primary { background: #2563eb; color: #fff; }
+  input[type=file] { display: none; }
+
+  #start {
+    min-height: 100vh; min-height: 100dvh; max-width: 420px; margin: 0 auto;
+    padding: calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px);
+    display: flex; flex-direction: column; justify-content: center; gap: 16px; text-align: center;
+  }
+  #start h1 { font-size: 30px; }
+  #start p { color: #98a2b3; line-height: 1.4; margin-bottom: 12px; }
+  #start label.button { padding: 20px; font-size: 22px; }
+
+  header {
+    position: sticky; top: 0; z-index: 2; background: #111418; text-align: center;
+    padding: calc(env(safe-area-inset-top) + 10px) 12px 10px;
+  }
+  #count { font-size: 22px; font-weight: 700; }
+  #hint { font-size: 14px; color: #98a2b3; margin-top: 4px; }
+  #wrap { padding: 0 8px calc(env(safe-area-inset-bottom) + 90px); }
+  #stage { position: relative; margin: 0 auto; overflow: hidden; border-radius: 8px; }
+  #stage canvas { display: block; width: 100%; }
+  .fixing #stage { touch-action: none; }
+  .item { position: absolute; border-radius: 6px; border-bottom: 2px solid rgba(37,99,235,.55); }
+  .item.done { background: rgba(60,66,76,.55); border-bottom: 0; }
+  .item.done::after {
+    content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 4px; margin-top: -2px;
+    background: #dc2626; border-radius: 2px;
+  }
+  .fixing .item { border: 2px solid #2563eb; background: rgba(37,99,235,.15); }
+  .fixing .item::after { display: none; }
+  .item.drawing { border: 2px dashed #dc2626; }
+  footer {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 2; background: #111418;
+    display: flex; gap: 8px; padding: 10px 10px calc(env(safe-area-inset-bottom) + 10px);
+  }
+  footer button { flex: 1; }
+  button:disabled { opacity: .4; }
+
+  #busy {
+    position: fixed; inset: 0; z-index: 5; background: rgba(17,20,24,.9);
+    display: flex; align-items: center; justify-content: center; font-size: 22px;
+  }
+</style>
+</head>
+<body>
+
+<section id="start">
+  <h1>Grocery List</h1>
+  <p>Take a picture of your handwritten list. Then tap each item as it goes in the cart.</p>
+  <label class="button primary">Take a photo<input type="file" accept="image/*" capture="environment" class="pick"></label>
+  <label class="button">Choose a photo<input type="file" accept="image/*" class="pick"></label>
+  <button id="back" hidden>Back to my list</button>
+</section>
+
+<section id="list" hidden>
+  <header>
+    <div id="count"></div>
+    <div id="hint"></div>
+  </header>
+  <div id="wrap"><div id="stage"><canvas id="view"></canvas></div></div>
+  <footer id="shopBar">
+    <button id="fix">Fix lines</button>
+    <button id="uncheck">Uncheck all</button>
+    <button id="newList">New list</button>
+  </footer>
+  <footer id="fixBar" hidden>
+    <button id="undo">Undo</button>
+    <button id="clearBoxes">Remove all</button>
+    <button id="fixDone" class="primary">Done</button>
+  </footer>
+</section>
+
+<div id="busy" hidden>Finding your items…</div>
+
+<script src="detect.js"></script>
+<script>
+const KEY = "grocery-list";
+const $ = id => document.getElementById(id);
+const stage = $("stage"), view = $("view");
+
+let list = null;      // { img (data URL), w, h, items: [{x, y, w, h, done}] }
+let photo = null;     // decoded <img> of list.img
+let fixing = false;
+let history = [];     // item snapshots for Undo
+let crop = { x: 0, y: 0, w: 1, h: 1 };
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(list)); }
+  catch (e) { console.warn("Could not save the list", e); }
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+// ---- photo to list ----
+
+function canvasOf(w, h) {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  return c;
+}
+
+const pixels = c => c.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, c.width, c.height);
+
+async function handleFile(file) {
+  $("busy").hidden = false;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImage(url);
+    await new Promise(r => setTimeout(r, 50)); // let "Finding…" appear
+
+    const scale = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
+    const small = canvasOf(w, h);
+    small.getContext("2d").drawImage(img, 0, 0, w, h);
+
+    // Straighten a tilted photo so the lines run level.
+    const a = estimateSkew(pixels(small));
+    const cos = Math.cos(a), sin = Math.abs(Math.sin(a));
+    const level = canvasOf(Math.round(w * cos + h * sin), Math.round(w * sin + h * cos));
+    const g = level.getContext("2d", { willReadFrequently: true });
+    g.translate(level.width / 2, level.height / 2);
+    g.rotate(-a);
+    g.drawImage(small, -w / 2, -h / 2);
+    const items = findLines(pixels(level)).map(b => ({ ...b, done: false }));
+
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalCompositeOperation = "destination-over";
+    g.fillStyle = "#111418";
+    g.fillRect(0, 0, level.width, level.height);
+
+    list = { img: level.toDataURL("image/jpeg", 0.8), w: level.width, h: level.height, items };
+    photo = await loadImage(list.img);
+    save();
+    showList(items.length === 0);
+  } catch (e) {
+    console.error(e);
+    alert("Sorry, that photo couldn't be opened. Please try another.");
+  } finally {
+    URL.revokeObjectURL(url);
+    $("busy").hidden = true;
+  }
+}
+
+// ---- screens ----
+
+function showStart() {
+  $("start").hidden = false;
+  $("list").hidden = true;
+  $("back").hidden = !list;
+}
+
+function showList(startFixing = false) {
+  $("start").hidden = true;
+  $("list").hidden = false;
+  window.scrollTo(0, 0);
+  setFixing(startFixing);
+  keepAwake();
+}
+
+function setFixing(on) {
+  fixing = on;
+  history = [];
+  $("list").classList.toggle("fixing", on);
+  $("shopBar").hidden = on;
+  $("fixBar").hidden = !on;
+  render();
+}
+
+// Shopping shows just the written part, zoomed; fixing shows the whole photo.
+function cropFor() {
+  if (fixing || !list.items.length) return { x: 0, y: 0, w: list.w, h: list.h };
+  const x0 = Math.min(...list.items.map(i => i.x)), y0 = Math.min(...list.items.map(i => i.y));
+  const x1 = Math.max(...list.items.map(i => i.x + i.w)), y1 = Math.max(...list.items.map(i => i.y + i.h));
+  const m = Math.max(16, (x1 - x0) * 0.06);
+  const x = Math.max(0, x0 - m), y = Math.max(0, y0 - m);
+  return { x, y, w: Math.min(list.w, x1 + m) - x, h: Math.min(list.h, y1 + m) - y };
+}
+
+function render() {
+  crop = cropFor();
+  view.width = Math.round(crop.w);
+  view.height = Math.round(crop.h);
+  view.getContext("2d").drawImage(photo, crop.x, crop.y, crop.w, crop.h, 0, 0, view.width, view.height);
+
+  let width = $("wrap").clientWidth - 16;
+  if (fixing) { // fit on screen, since dragging can't also scroll
+    const room = window.innerHeight - stage.getBoundingClientRect().top - $("fixBar").offsetHeight - 8;
+    width = Math.min(width, room * crop.w / crop.h);
+  }
+  stage.style.width = width + "px";
+
+  stage.querySelectorAll(".item").forEach(el => el.remove());
+  for (const item of list.items) {
+    const el = document.createElement("div");
+    el.className = "item" + (item.done ? " done" : "");
+    place(el, item);
+    stage.appendChild(el);
+  }
+  status();
+}
+
+function place(el, b) {
+  el.style.left = (b.x - crop.x) / crop.w * 100 + "%";
+  el.style.top = (b.y - crop.y) / crop.h * 100 + "%";
+  el.style.width = b.w / crop.w * 100 + "%";
+  el.style.height = b.h / crop.h * 100 + "%";
+}
+
+function status() {
+  const n = list.items.length, done = list.items.filter(i => i.done).length;
+  if (fixing) {
+    $("count").textContent = n + (n === 1 ? " line" : " lines");
+    $("hint").textContent = "Tap a box to remove it. Drag across an item to box it.";
+  } else {
+    $("count").textContent = n && done === n ? "All done! 🎉" : done + " of " + n + " in the cart";
+    $("hint").textContent = "Tap an item to cross it off. Tap again to undo.";
+  }
+  $("undo").disabled = !history.length;
+}
+
+// ---- tapping and dragging ----
+
+function toPhoto(e) {
+  const r = stage.getBoundingClientRect();
+  return {
+    x: crop.x + (e.clientX - r.left) / r.width * crop.w,
+    y: crop.y + (e.clientY - r.top) / r.height * crop.h,
+    px: crop.w / r.width, // photo pixels per screen pixel
+  };
+}
+
+// The box under the finger, or the closest one within a few millimetres.
+function itemAt(p) {
+  let best = -1, bestScore = Infinity;
+  list.items.forEach((b, i) => {
+    const dx = Math.max(b.x - p.x, 0, p.x - b.x - b.w);
+    const dy = Math.max(b.y - p.y, 0, p.y - b.y - b.h);
+    const d = Math.hypot(dx, dy);
+    if (d > 16 * p.px) return;
+    const score = d * 1000 + Math.hypot(p.x - b.x - b.w / 2, p.y - b.y - b.h / 2);
+    if (score < bestScore) { bestScore = score; best = i; }
+  });
+  return best;
+}
+
+stage.addEventListener("click", e => {
+  if (fixing) return;
+  const i = itemAt(toPhoto(e));
+  if (i < 0) return;
+  list.items[i].done = !list.items[i].done;
+  stage.querySelectorAll(".item")[i].classList.toggle("done", list.items[i].done);
+  save();
+  status();
+});
+
+let drag = null;
+
+function dragBox(p) {
+  return {
+    x: Math.max(0, Math.min(drag.from.x, p.x)),
+    y: Math.max(0, Math.min(drag.from.y, p.y)),
+    w: Math.abs(p.x - drag.from.x),
+    h: Math.abs(p.y - drag.from.y),
+    done: false,
+  };
+}
+
+stage.addEventListener("pointerdown", e => {
+  if (!fixing || !e.isPrimary) return;
+  drag = { from: toPhoto(e), el: null, moved: false };
+  stage.setPointerCapture(e.pointerId);
+});
+
+stage.addEventListener("pointermove", e => {
+  if (!drag || !e.isPrimary) return;
+  const p = toPhoto(e);
+  if (Math.hypot(p.x - drag.from.x, p.y - drag.from.y) > 10 * p.px) drag.moved = true;
+  if (!drag.moved) return;
+  if (!drag.el) {
+    drag.el = document.createElement("div");
+    drag.el.className = "item drawing";
+    stage.appendChild(drag.el);
+  }
+  place(drag.el, dragBox(p));
+});
+
+stage.addEventListener("pointerup", e => {
+  if (!drag || !e.isPrimary) return;
+  const p = toPhoto(e);
+  const before = list.items.slice();
+  if (drag.moved) {
+    const box = dragBox(p);
+    // A new box replaces any it mostly covers, so one swipe joins split words.
+    if (box.w > 10 * p.px) {
+      box.h = Math.max(box.h, 24 * p.px);
+      list.items = list.items.filter(b => {
+        const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+        return !(cx > box.x && cx < box.x + box.w && cy > box.y && cy < box.y + box.h);
+      });
+      list.items.push(box);
+      list.items.sort((a, b) => a.y - b.y || a.x - b.x);
+      history.push(before);
+    }
+  } else {
+    const i = itemAt(p);
+    if (i >= 0) { list.items.splice(i, 1); history.push(before); }
+  }
+  drag = null;
+  save();
+  render();
+});
+
+stage.addEventListener("pointercancel", () => { drag = null; render(); });
+
+// ---- buttons ----
+
+document.querySelectorAll(".pick").forEach(input => input.addEventListener("change", () => {
+  const file = input.files[0];
+  input.value = "";
+  if (file) handleFile(file);
+}));
+
+$("back").onclick = () => showList();
+$("newList").onclick = showStart;
+$("fix").onclick = () => setFixing(true);
+$("fixDone").onclick = () => setFixing(false);
+$("undo").onclick = () => { list.items = history.pop(); save(); render(); };
+$("clearBoxes").onclick = () => {
+  if (!list.items.length) return;
+  history.push(list.items);
+  list.items = [];
+  save();
+  render();
+};
+$("uncheck").onclick = () => {
+  if (!list.items.some(i => i.done) || !confirm("Uncheck every item?")) return;
+  list.items.forEach(i => i.done = false);
+  save();
+  render();
+};
+
+window.addEventListener("resize", () => { if (!$("list").hidden && !drag) render(); });
+
+// Stop the screen dimming mid-aisle, where the phone allows it.
+async function keepAwake() {
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && !$("list").hidden) keepAwake();
+});
+
+// Pick up where we left off.
+(async () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY));
+    if (!saved) return;
+    photo = await loadImage(saved.img);
+    list = saved;
+    showList();
+  } catch (e) { console.warn("Could not restore the list", e); }
+})();
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
