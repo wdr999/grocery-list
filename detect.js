@@ -2,7 +2,99 @@
 // clumps of ink that sit side by side and draws one box around each clump.
 // Both functions take an ImageData; transparent pixels are ignored.
 
+// Where the paper is, so chairs, railings and table tops aren't read as writing.
+// Takes the biggest evenly coloured patch (plus any patches of the same shade,
+// for lined paper) with the holes filled in. Returns a test for "is
+// this pixel on the paper?", or null if no sheet stands out.
+function findPaper(img) {
+  const { width: W, height: H, data } = img;
+  const k = Math.ceil(Math.max(W, H) / 320);
+  const w = Math.floor(W / k), h = Math.floor(H / k);
+  const rgb = new Float32Array(w * h * 3), label = new Int32Array(w * h);
+  let total = 0;
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      let ok = true;
+      for (let dy = 0; dy < k; dy++)
+        for (let dx = 0; dx < k; dx++) {
+          const p = ((y * k + dy) * W + x * k + dx) * 4;
+          if (data[p + 3] < 255) ok = false;
+          for (let c = 0; c < 3; c++) rgb[i * 3 + c] += data[p + c] / (k * k);
+        }
+      if (ok) total++; else label[i] = -1;
+    }
+
+  const near = (i, j) =>
+    Math.abs(rgb[i * 3] - rgb[j * 3]) <= 7 &&
+    Math.abs(rgb[i * 3 + 1] - rgb[j * 3 + 1]) <= 7 &&
+    Math.abs(rgb[i * 3 + 2] - rgb[j * 3 + 2]) <= 7;
+  const patches = [], stack = [];
+  for (let s = 0; s < w * h; s++) {
+    if (label[s]) continue;
+    const patch = { n: 0, mean: [0, 0, 0], cells: [] };
+    label[s] = patches.length + 1;
+    stack.push(s);
+    while (stack.length) {
+      const i = stack.pop(), x = i % w;
+      patch.n++;
+      patch.cells.push(i);
+      for (let c = 0; c < 3; c++) patch.mean[c] += rgb[i * 3 + c];
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) {
+        if (j < 0 || j >= w * h || label[j] || !near(i, j)) continue;
+        label[j] = label[s];
+        stack.push(j);
+      }
+    }
+    patch.mean = patch.mean.map(v => v / patch.n);
+    patches.push(patch);
+  }
+  const main = patches.reduce((a, b) => (b.n > a.n ? b : a), patches[0]);
+  if (!main || main.n < total * 0.2 || Math.max(...main.mean) < 80) return null;
+
+  const on = new Uint8Array(w * h);
+  for (const p of patches)
+    if (p === main || (p.n > total * 0.01 && p.mean.every((v, c) => Math.abs(v - main.mean[c]) < 14)))
+      for (const i of p.cells) on[i] = 1;
+
+  // Grow or shrink the area by d cells. Beyond the photo counts as "no change".
+  const spread = (from, value, d) => {
+    let cur = from;
+    for (let n = 0; n < d; n++) {
+      const next = cur.slice();
+      for (let i = 0; i < w * h; i++) {
+        if (cur[i] === value) continue;
+        const x = i % w;
+        if ((x > 0 && cur[i - 1] === value) || (x < w - 1 && cur[i + 1] === value) ||
+            (i >= w && cur[i - w] === value) || (i + w < w * h && cur[i + w] === value)) next[i] = value;
+      }
+      cur = next;
+    }
+    return cur;
+  };
+
+  // Bridge thin gaps (ruled lines), then fill the holes the writing left.
+  const closed = spread(on, 1, 2);
+  const outside = new Uint8Array(w * h);
+  const visit = i => { if (!closed[i] && !outside[i]) { outside[i] = 1; stack.push(i); } };
+  for (let x = 0; x < w; x++) { visit(x); visit((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { visit(y * w); visit(y * w + w - 1); }
+  while (stack.length) {
+    const i = stack.pop(), x = i % w;
+    if (x > 0) visit(i - 1);
+    if (x < w - 1) visit(i + 1);
+    if (i >= w) visit(i - w);
+    if (i + w < w * h) visit(i + w);
+  }
+
+  // Stay a little inside the edge, which otherwise looks like a pen stroke.
+  const inside = spread(outside.map(v => 1 - v), 0, 2 + Math.max(2, Math.round(w * 0.01)));
+  return (x, y) => inside[Math.min(h - 1, Math.floor(y / k)) * w + Math.min(w - 1, Math.floor(x / k))] === 1;
+}
+
 // Ink = noticeably darker than the paper around it (copes with shadows).
+// Pencil is often faint, so a clearly dark spot also pulls in the paler stroke
+// joined to it. Paler marks with no dark spot are treated as paper grain.
 function inkMask(img) {
   const { width: W, height: H, data } = img;
   const gray = new Uint8Array(W * H), valid = new Uint8Array(W * H);
@@ -23,18 +115,28 @@ function inkMask(img) {
     }
   }
   const r = Math.max(8, Math.round(Math.max(W, H) / 50));
-  const ink = new Uint8Array(W * H);
+  const ink = new Uint8Array(W * H), faint = new Uint8Array(W * H);
+  const seeds = [];
+  const onPaper = findPaper(img);
   for (let y = 0; y < H; y++) {
     const y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
-      if (!valid[i]) continue;
+      if (!valid[i] || (onPaper && !onPaper(x, y))) continue;
       const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1);
       const n = cnt[y1 * S + x1] - cnt[y0 * S + x1] - cnt[y1 * S + x0] + cnt[y0 * S + x0];
       const mean = (sum[y1 * S + x1] - sum[y0 * S + x1] - sum[y1 * S + x0] + sum[y0 * S + x0]) / n;
-      if (mean > 80 && gray[i] < mean * 0.84 && mean - gray[i] > 20) ink[i] = 1;
+      if (mean <= 80) continue;
+      if (gray[i] < mean * 0.92 && mean - gray[i] > 10) faint[i] = 1;
+      if (gray[i] < mean * 0.85 && mean - gray[i] > 18) { ink[i] = 1; seeds.push(i); }
     }
   }
+  while (seeds.length) {
+    const i = seeds.pop(), x = i % W;
+    for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i - W, i + W])
+      if (j >= 0 && j < W * H && faint[j] && !ink[j]) { ink[j] = 1; seeds.push(j); }
+  }
+  ink.onPaper = onPaper;
   return ink;
 }
 
@@ -77,16 +179,22 @@ function eraseLongRuns(ink, W, H) {
   for (const i of erase) ink[i] = 0;
 }
 
-// Connected blobs of ink, as bounding boxes.
+// Connected blobs of ink, as bounding boxes. `edge` marks the ones that run
+// up to the edge of the paper.
 function blobs(ink, W, H) {
+  const on = ink.onPaper, d = 8 * Math.ceil(Math.max(W, H) / 320);
+  const nearEdge = (x, y) =>
+    !on(Math.max(0, x - d), y) || !on(Math.min(W - 1, x + d), y) ||
+    !on(x, Math.max(0, y - d)) || !on(x, Math.min(H - 1, y + d));
   const out = [], stack = [];
   for (let s = 0; s < W * H; s++) {
     if (ink[s] !== 1) continue;
-    let x0 = W, x1 = 0, y0 = H, y1 = 0, area = 0;
+    let x0 = W, x1 = 0, y0 = H, y1 = 0, area = 0, edge = false;
     stack.push(s); ink[s] = 2;
     while (stack.length) {
       const i = stack.pop(), x = i % W, y = (i - x) / W;
       area++;
+      if (on && !edge && nearEdge(x, y)) edge = true;
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
       if (y < y0) y0 = y;
@@ -99,7 +207,7 @@ function blobs(ink, W, H) {
           if (ink[j] === 1) { ink[j] = 2; stack.push(j); }
         }
     }
-    out.push({ x0, y0, x1: x1 + 1, y1: y1 + 1, w: x1 - x0 + 1, h: y1 - y0 + 1, area });
+    out.push({ x0, y0, x1: x1 + 1, y1: y1 + 1, w: x1 - x0 + 1, h: y1 - y0 + 1, area, edge });
   }
   return out;
 }
@@ -145,11 +253,13 @@ function findLines(img) {
     b.area >= 8 && b.h < H * 0.2 && b.w < W * 0.6 &&
     b.x0 > 1 && b.y0 > 1 && b.x1 < W - 1 && b.y1 < H - 1);
 
-  const heights = all.filter(b => b.area >= 30 && b.h >= 8).map(b => b.h).sort((a, b) => a - b);
-  if (!heights.length) return [];
-  const t = heights[Math.floor(heights.length * 0.6)]; // typical letter height
+  const solid = all.filter(b => b.area >= 30 && b.h >= 8).sort((a, b) => a.h - b.h);
+  if (!solid.length) return [];
+  let seen = solid.reduce((sum, b) => sum + b.area, 0) / 2;
+  const t = solid.find(b => (seen -= b.area) <= 0).h; // typical letter height
 
-  const usable = all.filter(b => b.h < t * 4 && !(b.h < t * 0.25 && b.w > t * 3));
+  const usable = all.filter(b => b.h < t * 4 && !(b.h < t * 0.25 && b.w > t * 3) &&
+    !(b.edge && Math.min(b.w, b.h) < t * 0.5)); // slivers of the paper's edge
   const big = usable.filter(b => b.h >= t * 0.45);
   const small = usable.filter(b => b.h < t * 0.45);
 
@@ -200,7 +310,7 @@ function findLines(img) {
 
   const pad = Math.round(t * 0.2);
   return lines
-    .filter(g => g.x1 - g.x0 >= t * 1.2 && g.y1 - g.y0 >= t * 0.6 && g.area >= t * 3)
+    .filter(g => g.x1 - g.x0 >= t * 0.6 && g.y1 - g.y0 >= t * 0.6 && g.area >= t * 3)
     .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0)
     .map(g => {
       const x = Math.max(0, g.x0 - pad), y = Math.max(0, g.y0 - pad);
